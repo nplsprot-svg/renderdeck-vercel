@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="RenderDeck — Web studio untuk render semua jenis motion via GitHub Actions (maks. 15 job paralel), di-deploy di Vercel.">
+  <title>RenderDeck — Studio Render Motion</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231C1B18'/%3E%3Crect x='6' y='8' width='6' height='16' rx='1' fill='%23C84B31'/%3E%3Crect x='14' y='8' width='12' height='7' rx='1' fill='%23F4F1EA'/%3E%3Crect x='14' y='17' width='8' height='7' rx='1' fill='%232D6A4F'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="6" fill="#1C1B18"/>
+          <rect x="6" y="7" width="6" height="18" rx="1" fill="#C84B31"/>
+          <rect x="14" y="7" width="12" height="8" rx="1" fill="#F4F1EA"/>
+          <rect x="14" y="17" width="8" height="8" rx="1" fill="#2D6A4F"/>
+        </svg>
+        <div>
+          <h1>RenderDeck</h1>
+          <span class="brand-sub" id="server-repo">Menghubungkan ke server Vercel...</span>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="Menu studio">
+        <button type="button" class="tab-btn" role="tab" id="tab-render" aria-selected="true" aria-controls="view-render">Render Baru</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-monitor" aria-selected="false" aria-controls="view-monitor">Antrean & Unduh</button>
+      </nav>
+    </header>
+
+    <div class="status-banner" id="env-banner" role="status" aria-live="polite"></div>
+
+    <section class="quota-strip" aria-label="Alokasi kuota 20 slot GitHub Actions">
+      <div class="quota-head">
+        <h2 class="quota-title">Kuota 20 slot runner publik</h2>
+        <span class="quota-meta" id="quota-readout">15 dipakai render | 5 cadangan repo lain</span>
+      </div>
+      <div class="slot-grid" id="slot-grid" aria-hidden="true"></div>
+      <div class="quota-legend">
+        <span class="legend-item"><span class="dot active"></span>Dipakai render ini</span>
+        <span class="legend-item"><span class="dot reserved"></span>Cadangan repo lain (terkunci 5 slot)</span>
+        <span class="legend-item"><span class="dot idle"></span>Slot bebas tambahan</span>
+      </div>
+    </section>
+
+    <main>
+      <section class="panel-view active" id="view-render" role="tabpanel" aria-labelledby="tab-render">
+        <div class="grid-2">
+          <div>
+            <div class="section-box">
+              <h2>1. Pilih jenis motion</h2>
+              <div class="engine-list" id="engine-list" role="radiogroup" aria-label="Engine motion">
+                <button type="button" class="engine-btn selected" data-engine="html" role="radio" aria-checked="true">
+                  <span class="engine-name">HTML / Canvas / 3D</span>
+                  <span class="engine-note">CSS, SVG, GSAP, Three.js, p5</span>
+                </button>
+                <button type="button" class="engine-btn" data-engine="lottie" role="radio" aria-checked="false">
+                  <span class="engine-name">Lottie JSON</span>
+                  <span class="engine-note">Vector JSON ke MP4/WebM/GIF</span>
+                </button>
+                <button type="button" class="engine-btn" data-engine="manim" role="radio" aria-checked="false">
+                  <span class="engine-name">Manim Python</span>
+                  <span class="engine-note">Animasi rumus & grafik</span>
+                </button>
+                <button type="button" class="engine-btn" data-engine="remotion" role="radio" aria-checked="false">
+                  <span class="engine-name">Remotion</span>
+                  <span class="engine-note">React 2D & 3D dari repo</span>
+                </button>
+                <button type="button" class="engine-btn" data-engine="hyperframes" role="radio" aria-checked="false">
+                  <span class="engine-name">HyperFrames</span>
+                  <span class="engine-note">Proyek HyperFrames</span>
+                </button>
+              </div>
+
+              <div id="source-block">
+                <div class="field-grid cols-2">
+                  <div class="field">
+                    <label for="file-upload">Upload file sumber (opsional)</label>
+                    <input type="file" id="file-upload" accept=".html,.htm,.json,.py,.svg">
+                    <span class="field-hint" id="file-hint">Upload .html / .json / .py atau tempel kode di bawah.</span>
+                  </div>
+                  <div class="field">
+                    <label for="entry-path">Atau path file di repo</label>
+                    <input type="text" id="entry-path" class="mono" placeholder="index.html">
+                  </div>
+                </div>
+                <div class="field" style="margin-top: 10px;" id="paste-wrap">
+                  <label for="source-code">Kode sumber (HTML / Lottie JSON / Manim Python)</label>
+                  <textarea id="source-code" class="mono" rows="7" placeholder="Tempel kode motion di sini. Untuk HTML/Canvas, sediakan window.__seek(frame, fps) agar frame presisi."></textarea>
+                </div>
+              </div>
+
+              <div class="field-grid cols-2" style="margin-top: 10px;">
+                <div class="field">
+                  <label for="comp-in" id="comp-label">Composition / Scene / BG</label>
+                  <input type="text" id="comp-in" class="mono" value="Main" placeholder="Main">
+                </div>
+                <div class="field">
+                  <label for="audio-in">Path audio di repo (opsional)</label>
+                  <input type="text" id="audio-in" class="mono" placeholder="audio/mix.wav">
+                </div>
+              </div>
+            </div>
+
+            <div class="section-box">
+              <h2>2. Setelan video & 15 job paralel</h2>
+              <div class="field-grid cols-2">
+                <div class="field">
+                  <label for="preset-res">Preset resolusi</label>
+                  <select id="preset-res">
+                    <option value="1080x1920">9:16 Reels / Shorts (1080x1920)</option>
+                    <option value="1920x1080">16:9 YouTube (1920x1080)</option>
+                    <option value="1080x1080">1:1 Square (1080x1080)</option>
+                    <option value="1440x2560">9:16 2K Vertical (1440x2560)</option>
+                    <option value="custom">Kustom</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="out-format">Format output</label>
+                  <select id="out-format">
+                    <option value="mp4">MP4 (H.264, CRF 16)</option>
+                    <option value="webm">WebM (VP9)</option>
+                    <option value="gif">GIF animasi</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-grid cols-3" style="margin-top: 10px;">
+                <div class="field">
+                  <label for="width-in">Lebar (px)</label>
+                  <input type="number" id="width-in" inputmode="numeric" min="240" max="3840" value="1080">
+                </div>
+                <div class="field">
+                  <label for="height-in">Tinggi (px)</label>
+                  <input type="number" id="height-in" inputmode="numeric" min="240" max="3840" value="1920">
+                </div>
+                <div class="field">
+                  <label for="fps-in">FPS</label>
+                  <select id="fps-in">
+                    <option value="24">24 fps</option>
+                    <option value="30" selected>30 fps</option>
+                    <option value="60">60 fps</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-grid cols-2" style="margin-top: 10px;">
+                <div class="field">
+                  <label for="duration-in">Durasi (detik)</label>
+                  <input type="number" id="duration-in" inputmode="decimal" min="1" max="600" step="0.5" value="10">
+                </div>
+                <div class="field">
+                  <label for="frames-in">Total frame</label>
+                  <input type="number" id="frames-in" inputmode="numeric" min="1" max="36000" value="300">
+                </div>
+              </div>
+
+              <div class="field" style="margin-top: 12px;">
+                <label for="jobs-in">Jumlah job paralel (maks. 15)</label>
+                <div class="range-row">
+                  <input type="range" id="jobs-in" min="1" max="15" value="15">
+                  <span class="range-val" id="jobs-val">15 job</span>
+                </div>
+              </div>
+
+              <div class="field" id="pin-wrap" style="margin-top: 10px; display: none;">
+                <label for="access-key">PIN akses render</label>
+                <input type="password" id="access-key" class="mono" placeholder="Masukkan RENDER_ACCESS_KEY">
+              </div>
+
+              <div class="btn-row">
+                <button type="button" class="btn btn-primary" id="btn-submit">Mulai render</button>
+                <button type="button" class="btn" id="btn-sample">Isi contoh animasi HTML</button>
+              </div>
+              <div class="status-banner" id="submit-status" role="status" aria-live="polite"></div>
+            </div>
+          </div>
+
+          <aside>
+            <div class="section-box">
+              <h2>Ringkasan job</h2>
+              <ul class="summary-list">
+                <li><span>Engine</span><span id="sum-engine">HTML / Canvas / 3D</span></li>
+                <li><span>Output</span><span id="sum-res">1080x1920 @ 30 fps</span></li>
+                <li><span>Total frame</span><span id="sum-frames">300 frame (10.0s)</span></li>
+                <li><span>Paralelisme</span><span id="sum-jobs">15 runner (60 vCPU)</span></li>
+                <li><span>Beban per job</span><span id="sum-per-job">~20 frame</span></li>
+                <li><span>Cadangan akun</span><span id="sum-free">5 slot aman</span></li>
+              </ul>
+              <h3 class="sub-label">Pembagian chunk</h3>
+              <div class="chunk-preview" id="chunk-preview"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="panel-view" id="view-monitor" role="tabpanel" aria-labelledby="tab-monitor">
+        <div class="section-box">
+          <div class="monitor-bar">
+            <h2 style="margin: 0;">Antrean & hasil video</h2>
+            <div class="btn-row" style="margin: 0;">
+              <button type="button" class="btn" id="btn-refresh">Muat ulang</button>
+              <button type="button" class="btn" id="btn-auto" aria-pressed="false">Auto-cek: Mati</button>
+            </div>
+          </div>
+          <div class="status-banner" id="monitor-status" role="status" aria-live="polite"></div>
+
+          <div class="grid-2" style="margin-top: 14px;">
+            <div>
+              <h3 class="sub-label" style="margin-top: 0;">Run terbaru</h3>
+              <div class="run-list" id="run-list">
+                <div class="empty-state">Memuat daftar run...</div>
+              </div>
+            </div>
+            <div>
+              <div class="detail-head">
+                <h3 class="sub-label" style="margin: 0;" id="detail-title">Detail chunk & unduhan</h3>
+                <button type="button" class="btn btn-danger" id="btn-cancel" style="display: none; min-height: 36px; padding: 6px 12px;">Batalkan</button>
+              </div>
+              <div id="run-detail">
+                <div class="empty-state">Pilih salah satu run di kiri untuk memantau chunk dan mengunduh video final.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
