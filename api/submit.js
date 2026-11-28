@@ -20,7 +20,8 @@ module.exports = async function handler(req, res) {
     const format = ["mp4", "webm", "gif"].includes(body.format) ? body.format : "mp4";
     const glBackend = body.glBackend === "angle" ? "angle" : "swiftshader";
 
-    const jobId = "job-" + Date.now().toString(36);
+    const rawJobId = String(body.jobId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    const jobId = rawJobId || ("job-" + Date.now().toString(36));
     let sourcePath = String(body.sourcePath || "").trim();
     const repoUrl = String(body.repoUrl || "").trim();
     const composition = String(body.composition || "").trim();
@@ -30,18 +31,20 @@ module.exports = async function handler(req, res) {
       return res.status(400).json({ error: "URL repo harus link GitHub publik (https://github.com/user/repo)." });
     }
 
-    // 1. Uploaded binary/zip/text file (base64)
-    if (body.fileBase64 && typeof body.fileBase64 === "string") {
-      if (body.fileBase64.length > 5_200_000) {
-        return res.status(413).json({
-          error: "Ukuran file melebihi batas upload Vercel (~3,5 MB). Hapus folder node_modules sebelum zip, atau masukkan URL repo GitHub."
-        });
+    // 1. Pre-uploaded chunked ZIP (jobs/<jobId>/parts)
+    if (body.chunkedUpload && sourcePath) {
+      // Parts already committed via /api/upload-part
+    }
+    // 2. Single-request file upload (<= 2.5 MB)
+    else if (body.fileBase64 && typeof body.fileBase64 === "string") {
+      if (body.fileBase64.length > 3_800_000) {
+        return res.status(413).json({ error: "File besar harus dikirim lewat mode chunked upload." });
       }
       const safeName = String(body.fileName || "project.zip").replace(/[^a-zA-Z0-9._-]/g, "_");
       sourcePath = `jobs/${jobId}/${safeName}`;
       await putRepoFile(sourcePath, body.fileBase64, `Upload ${safeName} (${jobId})`, branch);
     }
-    // 2. Pasted text source (HTML / Lottie JSON / Manim Python)
+    // 3. Pasted text source (HTML / Lottie JSON / Manim Python)
     else if (body.sourceContent && typeof body.sourceContent === "string" && body.sourceContent.trim()) {
       const text = body.sourceContent;
       let ext = "html";
