@@ -1,0 +1,6 @@
+{
+  "name": "renderdeck-vercel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Web studio untuk render semua jenis motion via GitHub Actions (maks. 15 job paralel), siap deploy di Vercel."
+}
