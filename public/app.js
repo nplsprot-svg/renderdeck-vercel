@@ -1,14 +1,6 @@
 const MAX_ACCOUNT_JOBS = 20;
 const MAX_RENDER_JOBS = 15;
 
-const ENGINE_META = {
-  html: { label: "HTML / Canvas / 3D", compLabel: "Nama output", compDefault: "web-motion", entryDefault: "index.html", paste: true },
-  lottie: { label: "Lottie JSON", compLabel: "Background hex", compDefault: "#FFFFFF", entryDefault: "animation.json", paste: true },
-  manim: { label: "Manim Python", compLabel: "Nama class Scene", compDefault: "MainScene", entryDefault: "scene.py", paste: true },
-  remotion: { label: "Remotion", compLabel: "Composition ID", compDefault: "WhaleShort", entryDefault: "src/index.ts", paste: false },
-  hyperframes: { label: "HyperFrames", compLabel: "Nama output", compDefault: "hyperframes-clip", entryDefault: "index.html", paste: false }
-};
-
 const SAMPLE_HTML = `<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><style>
@@ -40,8 +32,9 @@ window.__seek(0, 30);
 </script></body></html>`;
 
 const state = {
-  engine: "html",
-  uploadedFileName: "",
+  fileName: "",
+  fileBase64: "",
+  fileSize: 0,
   runs: [],
   selectedRunId: null,
   autoTimer: null
@@ -53,16 +46,10 @@ const $$ = (s) => Array.from(document.querySelectorAll(s));
 const elSlotGrid = $("#slot-grid");
 const elQuotaReadout = $("#quota-readout");
 const elJobs = $("#jobs-in");
-const elWidth = $("#width-in");
-const elHeight = $("#height-in");
-const elFps = $("#fps-in");
-const elDuration = $("#duration-in");
-const elFrames = $("#frames-in");
 const elFormat = $("#out-format");
-const elEntry = $("#entry-path");
-const elComp = $("#comp-in");
-const elAudio = $("#audio-in");
+const elRepoUrl = $("#repo-url");
 const elSource = $("#source-code");
+const elFile = $("#file-upload");
 
 function showBanner(id, type, msg) {
   const el = $(id);
@@ -88,47 +75,38 @@ function renderQuotaSlots(jobs) {
   elQuotaReadout.textContent = jobs + " dipakai render | " + (MAX_ACCOUNT_JOBS - jobs) + " slot bebas untuk repo lain";
 }
 
+function detectClientHint() {
+  if (state.fileName) {
+    const low = state.fileName.toLowerCase();
+    if (low.endsWith(".zip")) return { src: state.fileName + " (" + (state.fileSize / 1024).toFixed(0) + " KB)", eng: "ZIP (Auto-detect di runner)" };
+    if (low.endsWith(".json")) return { src: state.fileName, eng: "Lottie JSON" };
+    if (low.endsWith(".py")) return { src: state.fileName, eng: "Manim Python" };
+    return { src: state.fileName, eng: "HTML / Canvas / SVG" };
+  }
+  const url = elRepoUrl.value.trim();
+  if (url) {
+    return { src: url.replace(/^https?:\/\/github\.com\//i, ""), eng: "GitHub Repo (Auto-detect)" };
+  }
+  const txt = elSource.value.trim();
+  if (txt) {
+    if (txt.startsWith("{") && txt.includes('"layers"')) return { src: "Kode tempel", eng: "Lottie JSON" };
+    if (/\bfrom\s+manim\b|\bimport\s+manim\b/.test(txt)) return { src: "Kode tempel", eng: "Manim Python" };
+    return { src: "Kode tempel", eng: "HTML / Canvas / 3D" };
+  }
+  return { src: "Belum dipilih", eng: "Auto-detect di runner" };
+}
+
 function updateSummary() {
   const jobs = Math.min(MAX_RENDER_JOBS, Math.max(1, Number(elJobs.value) || 15));
-  const total = Math.max(1, Number(elFrames.value) || 1);
-  const fps = Number(elFps.value) || 30;
-  const w = Number(elWidth.value) || 1080;
-  const h = Number(elHeight.value) || 1920;
-
   $("#jobs-val").textContent = jobs + " job";
   renderQuotaSlots(jobs);
 
-  $("#sum-engine").textContent = ENGINE_META[state.engine].label;
-  $("#sum-res").textContent = w + "x" + h + " @ " + fps + " fps";
-  $("#sum-frames").textContent = total + " frame (" + (total / fps).toFixed(1) + "s)";
+  const hint = detectClientHint();
+  $("#sum-source").textContent = hint.src;
+  $("#sum-engine").textContent = hint.eng;
+  $("#sum-format").textContent = elFormat.value.toUpperCase();
   $("#sum-jobs").textContent = jobs + " runner (" + (jobs * 4) + " vCPU)";
-  $("#sum-per-job").textContent = "~" + Math.ceil(total / jobs) + " frame";
   $("#sum-free").textContent = (MAX_ACCOUNT_JOBS - jobs) + " slot aman";
-
-  const lines = [];
-  for (let i = 0; i < jobs; i++) {
-    const start = Math.floor((i * total) / jobs);
-    const end = i === jobs - 1 ? total - 1 : Math.floor(((i + 1) * total) / jobs) - 1;
-    if (start <= end) {
-      lines.push("chunk-" + String(i).padStart(2, "0") + "  f" + start + " -> f" + end + "  (" + (end - start + 1) + " frame)");
-    }
-  }
-  $("#chunk-preview").textContent = lines.join("\n");
-}
-
-function selectEngine(eng) {
-  state.engine = eng;
-  const meta = ENGINE_META[eng];
-  $$(".engine-btn").forEach((b) => {
-    const on = b.dataset.engine === eng;
-    b.classList.toggle("selected", on);
-    b.setAttribute("aria-checked", on ? "true" : "false");
-  });
-  $("#comp-label").textContent = meta.compLabel;
-  elComp.value = meta.compDefault;
-  elEntry.placeholder = meta.entryDefault;
-  $("#paste-wrap").style.display = meta.paste ? "flex" : "none";
-  updateSummary();
 }
 
 async function loadConfig() {
@@ -145,16 +123,15 @@ async function loadConfig() {
     if (data.requiresKey) {
       $("#pin-wrap").style.display = "flex";
     }
-  } catch (err) {
+  } catch (_err) {
     $("#server-repo").textContent = "Mode lokal / API belum aktif";
-    showBanner("#env-banner", "warn", "API Vercel tidak merespons. Jalankan lewat `vercel dev` atau setelah deploy ke Vercel.");
   }
 }
 
 async function submitRender() {
   const btn = $("#btn-submit");
   btn.disabled = true;
-  showBanner("#submit-status", "warn", "Mengirim proyek & memicu GitHub Actions...");
+  showBanner("#submit-status", "warn", "Mengunggah sumber & memicu auto-detect di GitHub Actions...");
 
   try {
     const headers = { "Content-Type": "application/json" };
@@ -162,18 +139,18 @@ async function submitRender() {
     if (pin) headers["x-access-key"] = pin;
 
     const payload = {
-      engine: state.engine,
-      entryPath: elEntry.value.trim(),
-      sourceContent: ENGINE_META[state.engine].paste ? elSource.value : "",
-      fileName: state.uploadedFileName,
-      composition: elComp.value.trim(),
-      audioPath: elAudio.value.trim(),
-      width: Number(elWidth.value),
-      height: Number(elHeight.value),
-      fps: Number(elFps.value),
-      totalFrames: Number(elFrames.value),
+      fileName: state.fileName,
+      fileBase64: state.fileBase64,
+      sourceContent: state.fileBase64 ? "" : elSource.value,
+      repoUrl: elRepoUrl.value.trim(),
+      format: elFormat.value,
       jobs: Math.min(MAX_RENDER_JOBS, Math.max(1, Number(elJobs.value))),
-      format: elFormat.value
+      width: $("#width-in").value ? Number($("#width-in").value) : 0,
+      height: $("#height-in").value ? Number($("#height-in").value) : 0,
+      fps: $("#fps-in").value ? Number($("#fps-in").value) : 0,
+      totalFrames: $("#frames-in").value ? Number($("#frames-in").value) : 0,
+      composition: $("#comp-in").value.trim(),
+      audioPath: $("#audio-in").value.trim()
     };
 
     const res = await fetch("/api/submit", {
@@ -351,7 +328,6 @@ async function cancelRun() {
   const headers = { "Content-Type": "application/json" };
   const pin = $("#access-key").value.trim();
   if (pin) headers["x-access-key"] = pin;
-
   try {
     const res = await fetch("/api/cancel", {
       method: "POST",
@@ -375,62 +351,52 @@ function switchTab(tab) {
 
 $("#tab-render").addEventListener("click", () => switchTab("render"));
 $("#tab-monitor").addEventListener("click", () => switchTab("monitor"));
-$("#engine-list").addEventListener("click", (e) => {
-  const b = e.target.closest(".engine-btn");
-  if (b) selectEngine(b.dataset.engine);
-});
 
-$("#file-upload").addEventListener("change", (e) => {
+elFile.addEventListener("change", (e) => {
   const file = e.target.files && e.target.files[0];
   if (!file) return;
-  state.uploadedFileName = file.name;
+  if (file.size > 3.6 * 1024 * 1024) {
+    showBanner("#submit-status", "err", "File terlalu besar (" + (file.size / 1024 / 1024).toFixed(1) + " MB). Batas upload Vercel ~3,5 MB — hapus node_modules dari ZIP atau gunakan URL repo GitHub.");
+    elFile.value = "";
+    return;
+  }
+  hideBanner("#submit-status");
+  state.fileName = file.name;
+  state.fileSize = file.size;
   const reader = new FileReader();
   reader.onload = () => {
-    elSource.value = String(reader.result || "");
-    $("#file-hint").textContent = "File siap dikirim: " + file.name;
-  };
-  reader.readAsText(file);
-});
-
-$("#preset-res").addEventListener("change", (e) => {
-  if (e.target.value !== "custom") {
-    const [w, h] = e.target.value.split("x");
-    elWidth.value = w;
-    elHeight.value = h;
+    const dataUrl = String(reader.result || "");
+    state.fileBase64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : "";
+    $("#file-hint").textContent = "Siap diunggah: " + file.name + " (" + (file.size / 1024).toFixed(0) + " KB)";
     updateSummary();
-  }
+  };
+  reader.readAsDataURL(file);
 });
 
-[elWidth, elHeight].forEach((el) => el.addEventListener("input", () => {
-  $("#preset-res").value = "custom";
-  updateSummary();
-}));
+[elJobs, elFormat, elRepoUrl, elSource].forEach((el) => el.addEventListener("input", updateSummary));
 
-elDuration.addEventListener("input", () => {
-  elFrames.value = Math.round(Math.max(0.5, Number(elDuration.value) || 1) * (Number(elFps.value) || 30));
-  updateSummary();
-});
-
-elFrames.addEventListener("input", () => {
-  elDuration.value = (Math.max(1, Number(elFrames.value) || 1) / (Number(elFps.value) || 30)).toFixed(1);
-  updateSummary();
-});
-
-elFps.addEventListener("change", () => {
-  elFrames.value = Math.round(Math.max(0.5, Number(elDuration.value) || 1) * (Number(elFps.value) || 30));
-  updateSummary();
-});
-
-elJobs.addEventListener("input", updateSummary);
 $("#btn-submit").addEventListener("click", submitRender);
 $("#btn-sample").addEventListener("click", () => {
-  selectEngine("html");
+  state.fileName = "";
+  state.fileBase64 = "";
+  elFile.value = "";
+  elRepoUrl.value = "";
   elSource.value = SAMPLE_HTML;
-  state.uploadedFileName = "sample-orbit.html";
-  elDuration.value = "5";
-  elFrames.value = "150";
+  $("#frames-in").value = "150";
   updateSummary();
-  showBanner("#submit-status", "ok", "Contoh animasi Canvas HTML dimuat (150 frame). Klik Mulai render untuk tes.");
+  showBanner("#submit-status", "ok", "Contoh animasi Canvas HTML dimuat (150 frame). Klik Mulai render.");
+});
+
+$("#btn-clear").addEventListener("click", () => {
+  state.fileName = "";
+  state.fileBase64 = "";
+  state.fileSize = 0;
+  elFile.value = "";
+  elRepoUrl.value = "";
+  elSource.value = "";
+  $("#file-hint").textContent = "Untuk .zip proyek Remotion/HTML, hapus folder node_modules dulu agar muat di bawah 3,5 MB.";
+  hideBanner("#submit-status");
+  updateSummary();
 });
 
 $("#btn-refresh").addEventListener("click", loadRuns);
@@ -450,5 +416,5 @@ $("#btn-auto").addEventListener("click", () => {
   }
 });
 
-selectEngine("html");
+updateSummary();
 loadConfig();
