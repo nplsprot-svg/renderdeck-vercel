@@ -1,5 +1,7 @@
 const MAX_ACCOUNT_JOBS = 20;
 const MAX_RENDER_JOBS = 15;
+const CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB per part (~2.67 MB base64, aman di bawah limit 4.5 MB Vercel)
+const MAX_FILE_BYTES = 60 * 1024 * 1024; // 60 MB
 
 const SAMPLE_HTML = `<!DOCTYPE html>
 <html>
@@ -32,9 +34,7 @@ window.__seek(0, 30);
 </script></body></html>`;
 
 const state = {
-  fileName: "",
-  fileBase64: "",
-  fileSize: 0,
+  fileObj: null,
   runs: [],
   selectedRunId: null,
   autoTimer: null
@@ -63,6 +63,23 @@ function hideBanner(id) {
   el.textContent = "";
 }
 
+function formatSize(bytes) {
+  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(2) + " MB";
+  return Math.max(1, Math.round(bytes / 1024)) + " KB";
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result || "");
+      resolve(s.includes(",") ? s.split(",")[1] : "");
+    };
+    reader.onerror = () => reject(new Error("Gagal membaca file di browser."));
+    reader.readAsDataURL(blob);
+  });
+}
+
 function renderQuotaSlots(jobs) {
   elSlotGrid.textContent = "";
   for (let i = 0; i < MAX_ACCOUNT_JOBS; i++) {
@@ -76,17 +93,18 @@ function renderQuotaSlots(jobs) {
 }
 
 function detectClientHint() {
-  if (state.fileName) {
-    const low = state.fileName.toLowerCase();
-    if (low.endsWith(".zip")) return { src: state.fileName + " (" + (state.fileSize / 1024).toFixed(0) + " KB)", eng: "ZIP (Auto-detect di runner)" };
-    if (low.endsWith(".json")) return { src: state.fileName, eng: "Lottie JSON" };
-    if (low.endsWith(".py")) return { src: state.fileName, eng: "Manim Python" };
-    return { src: state.fileName, eng: "HTML / Canvas / SVG" };
+  if (state.fileObj) {
+    const fn = state.fileObj.name;
+    const low = fn.toLowerCase();
+    const sz = formatSize(state.fileObj.size);
+    const parts = state.fileObj.size > CHUNK_BYTES ? (" | " + Math.ceil(state.fileObj.size / CHUNK_BYTES) + " part") : "";
+    if (low.endsWith(".zip")) return { src: fn + " (" + sz + parts + ")", eng: "ZIP (Auto-detect di runner)" };
+    if (low.endsWith(".json")) return { src: fn + " (" + sz + ")", eng: "Lottie JSON" };
+    if (low.endsWith(".py")) return { src: fn + " (" + sz + ")", eng: "Manim Python" };
+    return { src: fn + " (" + sz + ")", eng: "HTML / Canvas / SVG" };
   }
   const url = elRepoUrl.value.trim();
-  if (url) {
-    return { src: url.replace(/^https?:\/\/github\.com\//i, ""), eng: "GitHub Repo (Auto-detect)" };
-  }
+  if (url) return { src: url.replace(/^https?:\/\/github\.com\//i, ""), eng: "GitHub Repo (Auto-detect)" };
   const txt = elSource.value.trim();
   if (txt) {
     if (txt.startsWith("{") && txt.includes('"layers"')) return { src: "Kode tempel", eng: "Lottie JSON" };
@@ -120,9 +138,7 @@ async function loadConfig() {
       $("#server-repo").textContent = "Repo: " + data.repo + " (maks. " + data.maxJobs + " job)";
       hideBanner("#env-banner");
     }
-    if (data.requiresKey) {
-      $("#pin-wrap").style.display = "flex";
-    }
+    if (data.requiresKey) $("#pin-wrap").style.display = "flex";
   } catch (_err) {
     $("#server-repo").textContent = "Mode lokal / API belum aktif";
   }
@@ -131,17 +147,13 @@ async function loadConfig() {
 async function submitRender() {
   const btn = $("#btn-submit");
   btn.disabled = true;
-  showBanner("#submit-status", "warn", "Mengunggah sumber & memicu auto-detect di GitHub Actions...");
 
   try {
     const headers = { "Content-Type": "application/json" };
     const pin = $("#access-key").value.trim();
     if (pin) headers["x-access-key"] = pin;
 
-    const payload = {
-      fileName: state.fileName,
-      fileBase64: state.fileBase64,
-      sourceContent: state.fileBase64 ? "" : elSource.value,
+    const basePayload = {
       repoUrl: elRepoUrl.value.trim(),
       format: elFormat.value,
       jobs: Math.min(MAX_RENDER_JOBS, Math.max(1, Number(elJobs.value))),
@@ -153,10 +165,40 @@ async function submitRender() {
       audioPath: $("#audio-in").value.trim()
     };
 
+    if (state.fileObj && state.fileObj.size > CHUNK_BYTES) {
+      // Chunked upload 2 MB per request
+      const jobId = "job-" + Date.now().toString(36);
+      const totalParts = Math.ceil(state.fileObj.size / CHUNK_BYTES);
+      for (let i = 0; i < totalParts; i++) {
+        const pct = Math.round(((i + 1) / totalParts) * 100);
+        showBanner("#submit-status", "warn", "Mengunggah " + state.fileObj.name + " — bagian " + (i + 1) + "/" + totalParts + " (" + pct + "%)...");
+        const slice = state.fileObj.slice(i * CHUNK_BYTES, Math.min(state.fileObj.size, (i + 1) * CHUNK_BYTES));
+        const partBase64 = await blobToBase64(slice);
+        const upRes = await fetch("/api/upload-part", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ jobId, partIndex: i, totalParts, partBase64 })
+        });
+        const upData = await upRes.json();
+        if (!upRes.ok) throw new Error(upData.error || "Gagal unggah bagian " + (i + 1));
+      }
+      showBanner("#submit-status", "warn", "Semua bagian terunggah. Memicu render di GitHub Actions...");
+      basePayload.jobId = jobId;
+      basePayload.chunkedUpload = true;
+      basePayload.sourcePath = "jobs/" + jobId + "/parts";
+    } else if (state.fileObj) {
+      showBanner("#submit-status", "warn", "Mengunggah " + state.fileObj.name + " & memicu auto-detect...");
+      basePayload.fileName = state.fileObj.name;
+      basePayload.fileBase64 = await blobToBase64(state.fileObj);
+    } else {
+      showBanner("#submit-status", "warn", "Mengirim sumber & memicu auto-detect di GitHub Actions...");
+      basePayload.sourceContent = elSource.value;
+    }
+
     const res = await fetch("/api/submit", {
       method: "POST",
       headers,
-      body: JSON.stringify(payload)
+      body: JSON.stringify(basePayload)
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
@@ -355,30 +397,23 @@ $("#tab-monitor").addEventListener("click", () => switchTab("monitor"));
 elFile.addEventListener("change", (e) => {
   const file = e.target.files && e.target.files[0];
   if (!file) return;
-  if (file.size > 3.6 * 1024 * 1024) {
-    showBanner("#submit-status", "err", "File terlalu besar (" + (file.size / 1024 / 1024).toFixed(1) + " MB). Batas upload Vercel ~3,5 MB — hapus node_modules dari ZIP atau gunakan URL repo GitHub.");
+  if (file.size > MAX_FILE_BYTES) {
+    showBanner("#submit-status", "err", "File terlalu besar (" + formatSize(file.size) + "). Maksimal 60 MB lewat chunked upload, atau gunakan URL repo GitHub.");
     elFile.value = "";
     return;
   }
   hideBanner("#submit-status");
-  state.fileName = file.name;
-  state.fileSize = file.size;
-  const reader = new FileReader();
-  reader.onload = () => {
-    const dataUrl = String(reader.result || "");
-    state.fileBase64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : "";
-    $("#file-hint").textContent = "Siap diunggah: " + file.name + " (" + (file.size / 1024).toFixed(0) + " KB)";
-    updateSummary();
-  };
-  reader.readAsDataURL(file);
+  state.fileObj = file;
+  const mode = file.size > CHUNK_BYTES ? (" — otomatis dipecah jadi " + Math.ceil(file.size / CHUNK_BYTES) + " bagian x 2 MB") : "";
+  $("#file-hint").textContent = "Siap diunggah: " + file.name + " (" + formatSize(file.size) + mode + ")";
+  updateSummary();
 });
 
 [elJobs, elFormat, elRepoUrl, elSource].forEach((el) => el.addEventListener("input", updateSummary));
 
 $("#btn-submit").addEventListener("click", submitRender);
 $("#btn-sample").addEventListener("click", () => {
-  state.fileName = "";
-  state.fileBase64 = "";
+  state.fileObj = null;
   elFile.value = "";
   elRepoUrl.value = "";
   elSource.value = SAMPLE_HTML;
@@ -388,13 +423,11 @@ $("#btn-sample").addEventListener("click", () => {
 });
 
 $("#btn-clear").addEventListener("click", () => {
-  state.fileName = "";
-  state.fileBase64 = "";
-  state.fileSize = 0;
+  state.fileObj = null;
   elFile.value = "";
   elRepoUrl.value = "";
   elSource.value = "";
-  $("#file-hint").textContent = "Untuk .zip proyek Remotion/HTML, hapus folder node_modules dulu agar muat di bawah 3,5 MB.";
+  $("#file-hint").textContent = "Mendukung .zip hingga 60 MB (otomatis dipecah per 2 MB jika di atas 2 MB).";
   hideBanner("#submit-status");
   updateSummary();
 });
