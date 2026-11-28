@@ -70,6 +70,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Siapkan workspace & auto-detect proyek
         id: detect
         env:
@@ -113,6 +117,23 @@ jobs:
             exit 1
           fi
 
+          # Jika proyek Remotion, jalankan npx remotion compositions agar durationInFrames/fps/resolusi 100% akurat
+          REMOTION_META=""
+          if [ -f "_work/src/package.json" ] && grep -q '"remotion"' "_work/src/package.json"; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 >/dev/null
+            (
+              cd _work/src
+              if [ -f package-lock.json ]; then npm ci >/dev/null; else npm install >/dev/null; fi
+              ENTRY_CAND="src/index.ts"
+              for c in src/index.ts src/index.tsx src/index.js index.ts index.tsx; do
+                if [ -f "$c" ]; then ENTRY_CAND="$c"; break; fi
+              done
+              npx remotion compositions "$ENTRY_CAND" 2>&1 || true
+            ) > _work/remotion_comps.txt
+            cat _work/remotion_comps.txt
+          fi
+
           python3 - << 'PY'
           import os, json, re
 
@@ -144,35 +165,42 @@ jobs:
                           if os.path.isfile(os.path.join(root, cand)):
                               entry = cand
                               break
-                      for rel in all_files:
-                          if rel.endswith((".tsx", ".ts", ".jsx", ".js")) and ("Root" in rel or "index" in rel):
-                              txt = open(os.path.join(root, rel), "r", encoding="utf-8", errors="ignore").read()
-                              m = re.search(r"<Composition\b([^>]+)>", txt, re.S)
+                      # 1a. Parse exact Remotion CLI compositions output
+                      if os.path.isfile("_work/remotion_comps.txt"):
+                          raw_c = open("_work/remotion_comps.txt", "r", encoding="utf-8", errors="ignore").read()
+                          for line in raw_c.splitlines():
+                              m = re.match(r"^\s*([A-Za-z0-9_-]+)\s+(\d+(?:\.\d+)?)\s+(\d+)x(\d+)\s+(\d+)\s+\(", line)
                               if m:
-                                  attrs = m.group(1)
-                                  if not comp:
-                                      mc = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', attrs)
-                                      if mc: comp = mc.group(1)
-                                  if not fps:
-                                      mf = re.search(r'\bfps\s*=\s*\{(\d+)\}', attrs)
-                                      if mf: fps = int(mf.group(1))
-                                  if not width:
-                                      mw = re.search(r'\bwidth\s*=\s*\{(\d+)\}', attrs)
-                                      if mw: width = int(mw.group(1))
-                                  if not height:
-                                      mh = re.search(r'\bheight\s*=\s*\{(\d+)\}', attrs)
-                                      if mh: height = int(mh.group(1))
-                                  if not total_frames:
-                                      md = re.search(r'\bdurationInFrames\s*=\s*\{(\d+)\}', attrs)
-                                      if md: total_frames = int(md.group(1))
-                                  break
+                                  if not comp or m.group(1) == comp:
+                                      comp = comp or m.group(1)
+                                      fps = fps or int(round(float(m.group(2))))
+                                      width = width or int(m.group(3))
+                                      height = height or int(m.group(4))
+                                      total_frames = total_frames or int(m.group(5))
+                                      break
+                      # 1b. Fallback regex if CLI output didn't match
                       if not total_frames:
                           for rel in all_files:
-                              if rel.endswith(("story.ts", "story.tsx", "constants.ts")):
+                              if rel.endswith((".tsx", ".ts", ".jsx", ".js")) and ("Root" in rel or "index" in rel):
                                   txt = open(os.path.join(root, rel), "r", encoding="utf-8", errors="ignore").read()
-                                  mt = re.search(r'export\s+const\s+TOTAL\s*=\s*(\d+)', txt)
-                                  if mt:
-                                      total_frames = int(mt.group(1))
+                                  m = re.search(r"<Composition\b([^>]+)>", txt, re.S)
+                                  if m:
+                                      attrs = m.group(1)
+                                      if not comp:
+                                          mc = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', attrs)
+                                          if mc: comp = mc.group(1)
+                                      if not fps:
+                                          mf = re.search(r'\bfps\s*=\s*\{(\d+)\}', attrs)
+                                          if mf: fps = int(mf.group(1))
+                                      if not width:
+                                          mw = re.search(r'\bwidth\s*=\s*\{(\d+)\}', attrs)
+                                          if mw: width = int(mw.group(1))
+                                      if not height:
+                                          mh = re.search(r'\bheight\s*=\s*\{(\d+)\}', attrs)
+                                          if mh: height = int(mh.group(1))
+                                      if not total_frames:
+                                          md = re.search(r'\bdurationInFrames\s*=\s*\{(\d+)\}', attrs)
+                                          if md: total_frames = int(md.group(1))
                                       break
                   elif "hyperframes" in deps or "@hyperframes/cli" in deps:
                       engine = "hyperframes"
@@ -211,6 +239,7 @@ jobs:
               if htmls:
                   entry = next((h for h in htmls if os.path.basename(h) == "index.html"), htmls[0])
 
+          # External audio file (used only when audio is NOT rendered inside Remotion <Audio>)
           if not audio_path:
               for cand in ("audio/mix.wav", "audio/mix.mp3", "mix.wav", "audio.wav", "audio.mp3"):
                   if os.path.isfile(os.path.join(root, cand)):
@@ -322,6 +351,7 @@ jobs:
           FPS="${{ needs.plan.outputs.fps }}"
           TOTAL="${{ needs.plan.outputs.total_frames }}"
           CHUNKS="${{ needs.plan.outputs.chunks }}"
+          AUDIO_REL="${{ needs.plan.outputs.audio_path }}"
           CHUNK="${{ matrix.chunk }}"
           GL="${{ inputs.gl_backend || 'swiftshader' }}"
 
@@ -333,10 +363,14 @@ jobs:
           export START END W H FPS ENTRY COMP ENGINE
           mkdir -p out frames
           cd _work/src
-          echo "Engine=$ENGINE Entry=$ENTRY Comp=$COMP Chunk=$CHUNK/$CHUNKS Frames=$START-$END (${W}x${H}@${FPS})"
+          echo "Engine=$ENGINE Entry=$ENTRY Comp=$COMP Chunk=$CHUNK/$CHUNKS Frames=$START-$END (${W}x${H}@${FPS}) ExtAudio=$AUDIO_REL"
 
           if [ "$ENGINE" = "remotion" ]; then
             if [ -f package-lock.json ]; then npm ci; else npm install; fi
+            MUTE_FLAG=""
+            if [ -n "$AUDIO_REL" ]; then
+              MUTE_FLAG="--muted"
+            fi
             npx remotion render "$ENTRY" "$COMP" "../../out/chunk-${CHUNK}.mp4" \
               --frames="${START}-${END}" \
               --gl="$GL" \
@@ -344,7 +378,7 @@ jobs:
               --timeout=240000 \
               --codec=h264 \
               --crf=16 \
-              --muted
+              $MUTE_FLAG
 
           elif [ "$ENGINE" = "hyperframes" ]; then
             if [ -f package-lock.json ]; then npm ci; elif [ -f package.json ]; then npm install; fi
@@ -494,7 +528,16 @@ jobs:
           for i in $(seq 0 $((CHUNKS - 1))); do
             echo "file '../chunks/chunk-${i}.mp4'" >> out/parts.txt
           done
-          ffmpeg -y -f concat -safe 0 -i out/parts.txt -c copy out/video_only.mp4
+
+          HAS_AUDIO=$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 chunks/chunk-0.mp4 | head -n 1 || true)
+
+          if [ -n "$AUDIO_FILE" ]; then
+            ffmpeg -y -f concat -safe 0 -i out/parts.txt -c copy out/video_only.mp4
+          elif [ -n "$HAS_AUDIO" ]; then
+            ffmpeg -y -f concat -safe 0 -i out/parts.txt -c:v copy -c:a aac -b:a 192k -movflags +faststart out/video_only.mp4
+          else
+            ffmpeg -y -f concat -safe 0 -i out/parts.txt -c copy -movflags +faststart out/video_only.mp4
+          fi
 
           if [ "$FMT" = "gif" ]; then
             ffmpeg -y -i out/video_only.mp4 \
@@ -508,7 +551,7 @@ jobs:
             fi
           else
             if [ -n "$AUDIO_FILE" ]; then
-              ffmpeg -y -i out/video_only.mp4 -i "$AUDIO_FILE" -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest "out/${JOB_ID}-final.mp4"
+              ffmpeg -y -i out/video_only.mp4 -i "$AUDIO_FILE" -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart "out/${JOB_ID}-final.mp4"
             else
               cp out/video_only.mp4 "out/${JOB_ID}-final.mp4"
             fi
