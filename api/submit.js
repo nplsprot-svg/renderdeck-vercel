@@ -12,35 +12,52 @@ module.exports = async function handler(req, res) {
     const body = typeof req.body === "string" ? JSON.parse(req.body) : (req.body || {});
     const { branch } = getEnv();
 
-    const allowedEngines = ["html", "lottie", "manim", "remotion", "hyperframes"];
-    const engine = allowedEngines.includes(body.engine) ? body.engine : "html";
-    const width = Math.min(3840, Math.max(240, Number(body.width) || 1080));
-    const height = Math.min(3840, Math.max(240, Number(body.height) || 1920));
-    const fps = [24, 30, 60].includes(Number(body.fps)) ? Number(body.fps) : 30;
-    const totalFrames = Math.min(36000, Math.max(1, Math.floor(Number(body.totalFrames) || 300)));
+    const width = body.width ? Math.min(3840, Math.max(240, Number(body.width))) : 0;
+    const height = body.height ? Math.min(3840, Math.max(240, Number(body.height))) : 0;
+    const fps = [24, 30, 60].includes(Number(body.fps)) ? Number(body.fps) : 0;
+    const totalFrames = body.totalFrames ? Math.min(36000, Math.max(1, Math.floor(Number(body.totalFrames)))) : 0;
     const jobs = Math.min(MAX_RENDER_JOBS, Math.max(1, Math.floor(Number(body.jobs) || MAX_RENDER_JOBS)));
     const format = ["mp4", "webm", "gif"].includes(body.format) ? body.format : "mp4";
     const glBackend = body.glBackend === "angle" ? "angle" : "swiftshader";
 
     const jobId = "job-" + Date.now().toString(36);
-    let entryPath = String(body.entryPath || "").trim();
-    const composition = String(body.composition || "Main").trim();
+    let sourcePath = String(body.sourcePath || "").trim();
+    const repoUrl = String(body.repoUrl || "").trim();
+    const composition = String(body.composition || "").trim();
     const audioPath = String(body.audioPath || "").trim();
 
-    // If user pasted or uploaded source content, commit it into jobs/<jobId>/
-    if (body.sourceContent && typeof body.sourceContent === "string") {
-      const extMap = { html: "index.html", lottie: "animation.json", manim: "scene.py", hyperframes: "index.html" };
-      const fileName = String(body.fileName || extMap[engine] || "index.html").replace(/[^a-zA-Z0-9._-]/g, "_");
-      entryPath = `jobs/${jobId}/${fileName}`;
-      const b64 = Buffer.from(body.sourceContent, "utf8").toString("base64");
-      await putRepoFile(entryPath, b64, `Submit ${engine} motion ${jobId}`, branch);
+    if (repoUrl && !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/i.test(repoUrl)) {
+      return res.status(400).json({ error: "URL repo harus link GitHub publik (https://github.com/user/repo)." });
     }
 
-    if (!entryPath) {
-      entryPath = engine === "remotion" ? "src/index.ts" : engine === "manim" ? "scene.py" : "index.html";
+    // 1. Uploaded binary/zip/text file (base64)
+    if (body.fileBase64 && typeof body.fileBase64 === "string") {
+      if (body.fileBase64.length > 5_200_000) {
+        return res.status(413).json({
+          error: "Ukuran file melebihi batas upload Vercel (~3,5 MB). Hapus folder node_modules sebelum zip, atau masukkan URL repo GitHub."
+        });
+      }
+      const safeName = String(body.fileName || "project.zip").replace(/[^a-zA-Z0-9._-]/g, "_");
+      sourcePath = `jobs/${jobId}/${safeName}`;
+      await putRepoFile(sourcePath, body.fileBase64, `Upload ${safeName} (${jobId})`, branch);
+    }
+    // 2. Pasted text source (HTML / Lottie JSON / Manim Python)
+    else if (body.sourceContent && typeof body.sourceContent === "string" && body.sourceContent.trim()) {
+      const text = body.sourceContent;
+      let ext = "html";
+      const t = text.trim();
+      if (t.startsWith("{") && t.includes('"layers"')) ext = "json";
+      else if (/\bfrom\s+manim\b|\bimport\s+manim\b/.test(t)) ext = "py";
+      const safeName = String(body.fileName || `motion.${ext}`).replace(/[^a-zA-Z0-9._-]/g, "_");
+      sourcePath = `jobs/${jobId}/${safeName}`;
+      const b64 = Buffer.from(text, "utf8").toString("base64");
+      await putRepoFile(sourcePath, b64, `Paste ${safeName} (${jobId})`, branch);
     }
 
-    // Dispatch the universal 15-job workflow
+    if (!sourcePath && !repoUrl) {
+      return res.status(400).json({ error: "Upload file (.zip/.html/.json/.py), tempel kode, atau masukkan URL repo GitHub." });
+    }
+
     const workflowFile = String(body.workflowFile || "motion-render.yml").replace(/^.*\//, "");
     await ghFetch(`/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`, {
       method: "POST",
@@ -49,13 +66,13 @@ module.exports = async function handler(req, res) {
         ref: branch,
         inputs: {
           job_id: jobId,
-          engine,
-          entry: entryPath,
+          source_path: sourcePath,
+          repo_url: repoUrl,
           composition,
-          width: String(width),
-          height: String(height),
-          fps: String(fps),
-          total_frames: String(totalFrames),
+          width: width ? String(width) : "",
+          height: height ? String(height) : "",
+          fps: fps ? String(fps) : "",
+          total_frames: totalFrames ? String(totalFrames) : "",
           chunks: String(jobs),
           format,
           gl_backend: glBackend,
@@ -67,11 +84,9 @@ module.exports = async function handler(req, res) {
     res.status(200).json({
       ok: true,
       jobId,
-      engine,
-      entryPath,
+      sourcePath: sourcePath || repoUrl,
       jobs,
-      totalFrames,
-      message: `Render ${jobId} dikirim ke GitHub Actions (${jobs} job paralel).`
+      message: `Job ${jobId} dikirim ke GitHub Actions (auto-detect engine, maks. ${jobs} job paralel).`
     });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message || "Gagal memicu render." });
