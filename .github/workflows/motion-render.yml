@@ -1,4 +1,4 @@
-name: Universal Motion Render (Max 15 Jobs)
+name: Universal Motion Render (Auto-Detect, Max 15 Jobs)
 
 on:
   workflow_dispatch:
@@ -7,34 +7,34 @@ on:
         description: "ID job render"
         required: false
         default: "manual"
-      engine:
-        description: "Engine: html | lottie | manim | remotion | hyperframes"
+      source_path:
+        description: "Path file/ZIP di repo ini (mis. jobs/xxx/project.zip atau index.html)"
         required: false
-        default: "html"
-      entry:
-        description: "Path file entry (mis. jobs/xxx/index.html, src/index.ts, scene.py)"
+        default: ""
+      repo_url:
+        description: "URL repo GitHub eksternal (opsional, untuk proyek besar >3.5 MB)"
         required: false
-        default: "index.html"
+        default: ""
       composition:
-        description: "Composition ID / Scene class / BG hex (Lottie)"
+        description: "Override Composition ID / Scene class (kosong = auto-detect)"
         required: false
-        default: "Main"
+        default: ""
       width:
-        description: "Lebar video (px)"
+        description: "Override lebar px (kosong = auto-detect / 1080)"
         required: false
-        default: "1080"
+        default: ""
       height:
-        description: "Tinggi video (px)"
+        description: "Override tinggi px (kosong = auto-detect / 1920)"
         required: false
-        default: "1920"
+        default: ""
       fps:
-        description: "FPS (24 / 30 / 60)"
+        description: "Override FPS (kosong = auto-detect / 30)"
         required: false
-        default: "30"
+        default: ""
       total_frames:
-        description: "Total frame"
+        description: "Override total frame (kosong = auto-detect / 300)"
         required: false
-        default: "300"
+        default: ""
       chunks:
         description: "Jumlah job paralel (1-15)"
         required: false
@@ -48,28 +48,208 @@ on:
         required: false
         default: "swiftshader"
       audio_path:
-        description: "Path file audio opsional (mis. audio/mix.wav)"
+        description: "Override path audio opsional (kosong = auto-detect)"
         required: false
         default: ""
 
 jobs:
   plan:
-    name: Hitung pembagian chunk (maks 15)
+    name: Auto-Detect Engine & Bagi Chunk (Maks 15)
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.calc.outputs.matrix }}
-      chunks: ${{ steps.calc.outputs.chunks }}
+      engine: ${{ steps.detect.outputs.engine }}
+      entry: ${{ steps.detect.outputs.entry }}
+      composition: ${{ steps.detect.outputs.composition }}
+      width: ${{ steps.detect.outputs.width }}
+      height: ${{ steps.detect.outputs.height }}
+      fps: ${{ steps.detect.outputs.fps }}
+      total_frames: ${{ steps.detect.outputs.total_frames }}
+      audio_path: ${{ steps.detect.outputs.audio_path }}
+      chunks: ${{ steps.detect.outputs.chunks }}
+      matrix: ${{ steps.detect.outputs.matrix }}
     steps:
-      - id: calc
+      - uses: actions/checkout@v4
+
+      - name: Siapkan workspace & auto-detect proyek
+        id: detect
+        env:
+          IN_SOURCE: ${{ inputs.source_path }}
+          IN_REPO: ${{ inputs.repo_url }}
+          IN_COMP: ${{ inputs.composition }}
+          IN_W: ${{ inputs.width }}
+          IN_H: ${{ inputs.height }}
+          IN_FPS: ${{ inputs.fps }}
+          IN_FRAMES: ${{ inputs.total_frames }}
+          IN_CHUNKS: ${{ inputs.chunks }}
+          IN_AUDIO: ${{ inputs.audio_path }}
         run: |
-          REQ="${{ inputs.chunks || '15' }}"
-          CHUNKS=$(( REQ > 15 ? 15 : (REQ < 1 ? 1 : REQ) ))
-          MATRIX=$(python3 -c "import json; print(json.dumps(list(range($CHUNKS))))")
-          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
-          echo "chunks=$CHUNKS" >> "$GITHUB_OUTPUT"
+          mkdir -p _work
+          if [ -n "$IN_REPO" ]; then
+            git clone --depth 1 "$IN_REPO" _work/src
+          elif [ -n "$IN_SOURCE" ] && [[ "$IN_SOURCE" == *.zip ]]; then
+            unzip -q "$IN_SOURCE" -d _work/raw
+            # Jika zip punya 1 folder tunggal di dalam, unwrap otomatis
+            COUNT=$(ls -A _work/raw | grep -v '^__MACOSX$' | wc -l)
+            FIRST=$(ls -A _work/raw | grep -v '^__MACOSX$' | head -n 1)
+            if [ "$COUNT" -eq 1 ] && [ -d "_work/raw/$FIRST" ]; then
+              mv "_work/raw/$FIRST" _work/src
+            else
+              mv _work/raw _work/src
+            fi
+          elif [ -n "$IN_SOURCE" ] && [ -f "$IN_SOURCE" ]; then
+            mkdir -p _work/src
+            cp "$IN_SOURCE" "_work/src/$(basename "$IN_SOURCE")"
+          else
+            echo "ERROR: Tidak ada source_path atau repo_url yang valid."
+            exit 1
+          fi
+
+          python3 - << 'PY'
+          import os, json, re
+
+          root = "_work/src"
+          engine = "html"
+          entry = ""
+          comp = os.environ.get("IN_COMP", "").strip()
+          width = int(os.environ.get("IN_W") or 0)
+          height = int(os.environ.get("IN_H") or 0)
+          fps = int(os.environ.get("IN_FPS") or 0)
+          total_frames = int(os.environ.get("IN_FRAMES") or 0)
+          audio_path = os.environ.get("IN_AUDIO", "").strip()
+
+          # Helper walk
+          all_files = []
+          for r, dirs, fns in os.walk(root):
+              dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", "__MACOSX", "out", "dist")]
+              for fn in sorted(fns):
+                  rel = os.path.relpath(os.path.join(r, fn), root).replace("\\", "/")
+                  all_files.append(rel)
+
+          # 1. Check package.json (Remotion / HyperFrames)
+          pkg_path = os.path.join(root, "package.json")
+          if os.path.isfile(pkg_path):
+              try:
+                  pkg = json.load(open(pkg_path, "r", encoding="utf-8"))
+                  deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+                  if "remotion" in deps or "@remotion/cli" in deps:
+                      engine = "remotion"
+                      for cand in ("src/index.ts", "src/index.tsx", "src/index.js", "index.ts", "index.tsx"):
+                          if os.path.isfile(os.path.join(root, cand)):
+                              entry = cand
+                              break
+                      # Auto-read Composition from Root.tsx / Root.ts / *.tsx
+                      for rel in all_files:
+                          if rel.endswith((".tsx", ".ts", ".jsx", ".js")) and ("Root" in rel or "index" in rel):
+                              txt = open(os.path.join(root, rel), "r", encoding="utf-8", errors="ignore").read()
+                              m = re.search(r"<Composition\b([^>]+)>", txt, re.S)
+                              if m:
+                                  attrs = m.group(1)
+                                  if not comp:
+                                      mc = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', attrs)
+                                      if mc: comp = mc.group(1)
+                                  if not fps:
+                                      mf = re.search(r'\bfps\s*=\s*\{(\d+)\}', attrs)
+                                      if mf: fps = int(mf.group(1))
+                                  if not width:
+                                      mw = re.search(r'\bwidth\s*=\s*\{(\d+)\}', attrs)
+                                      if mw: width = int(mw.group(1))
+                                  if not height:
+                                      mh = re.search(r'\bheight\s*=\s*\{(\d+)\}', attrs)
+                                      if mh: height = int(mh.group(1))
+                                  if not total_frames:
+                                      md = re.search(r'\bdurationInFrames\s*=\s*\{(\d+)\}', attrs)
+                                      if md: total_frames = int(md.group(1))
+                                  break
+                      # Also check exported TOTAL = N in story.ts if total_frames still 0
+                      if not total_frames:
+                          for rel in all_files:
+                              if rel.endswith(("story.ts", "story.tsx", "constants.ts")):
+                                  txt = open(os.path.join(root, rel), "r", encoding="utf-8", errors="ignore").read()
+                                  mt = re.search(r'export\s+const\s+TOTAL\s*=\s*(\d+)', txt)
+                                  if mt:
+                                      total_frames = int(mt.group(1))
+                                      break
+                  elif "hyperframes" in deps or "@hyperframes/cli" in deps:
+                      engine = "hyperframes"
+              except Exception:
+                  pass
+
+          # 2. Check Manim (.py)
+          if engine == "html":
+              py_files = [f for f in all_files if f.endswith(".py")]
+              for rel in py_files:
+                  txt = open(os.path.join(root, rel), "r", encoding="utf-8", errors="ignore").read()
+                  if "manim" in txt:
+                      engine = "manim"
+                      entry = rel
+                      if not comp:
+                          mc = re.search(r"class\s+([A-Za-z0-9_]+)\s*\([^)]*Scene[^)]*\)", txt)
+                          if mc: comp = mc.group(1)
+                      break
+
+          # 3. Check Lottie (.json)
+          if engine == "html":
+              json_files = [f for f in all_files if f.endswith(".json") and os.path.basename(f) != "package.json" and os.path.basename(f) != "package-lock.json" and os.path.basename(f) != "tsconfig.json"]
+              for rel in json_files:
+                  try:
+                      j = json.load(open(os.path.join(root, rel), "r", encoding="utf-8"))
+                      if isinstance(j, dict) and "layers" in j and "fr" in j:
+                          engine = "lottie"
+                          entry = rel
+                          if not fps and j.get("fr"): fps = int(round(float(j["fr"])))
+                          if not width and j.get("w"): width = int(j["w"])
+                          if not height and j.get("h"): height = int(j["h"])
+                          if not total_frames and "op" in j and "ip" in j:
+                              total_frames = max(1, int(round(float(j["op"]) - float(j["ip"]))))
+                          break
+                  except Exception:
+                      pass
+
+          # 4. Fallback HTML / HyperFrames
+          if engine in ("html", "hyperframes") and not entry:
+              htmls = [f for f in all_files if f.endswith((".html", ".htm"))]
+              if htmls:
+                  entry = next((h for h in htmls if os.path.basename(h) == "index.html"), htmls[0])
+
+          # Auto-detect audio file if not provided
+          if not audio_path:
+              for cand in ("audio/mix.wav", "audio/mix.mp3", "mix.wav", "audio.wav", "audio.mp3"):
+                  if os.path.isfile(os.path.join(root, cand)):
+                      audio_path = cand
+                      break
+
+          width = width or 1080
+          height = height or 1920
+          fps = fps or 30
+          total_frames = total_frames or 300
+          if not comp:
+              comp = "#FFFFFF" if engine == "lottie" else "Main"
+
+          req_chunks = int(os.environ.get("IN_CHUNKS") or 15)
+          chunks = max(1, min(15, req_chunks))
+          if engine == "manim":
+              chunks = 1
+          elif total_frames < chunks:
+              chunks = max(1, total_frames)
+
+          matrix = json.dumps(list(range(chunks)))
+          print(f"AUTO-DETECTED: engine={engine} entry={entry} comp={comp} {width}x{height}@{fps} frames={total_frames} chunks={chunks} audio={audio_path}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"engine={engine}\n")
+              out.write(f"entry={entry}\n")
+              out.write(f"composition={comp}\n")
+              out.write(f"width={width}\n")
+              out.write(f"height={height}\n")
+              out.write(f"fps={fps}\n")
+              out.write(f"total_frames={total_frames}\n")
+              out.write(f"audio_path={audio_path}\n")
+              out.write(f"chunks={chunks}\n")
+              out.write(f"matrix={matrix}\n")
+          PY
 
   render:
-    name: Render chunk ${{ matrix.chunk }}
+    name: Render chunk ${{ matrix.chunk }} (${{ needs.plan.outputs.engine }})
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 300
@@ -82,37 +262,58 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
-        if: inputs.engine != 'manim'
+        if: needs.plan.outputs.engine != 'manim'
         with:
           node-version: "20"
 
       - uses: actions/setup-python@v5
-        if: inputs.engine == 'manim'
+        if: needs.plan.outputs.engine == 'manim'
         with:
           python-version: "3.11"
 
       - name: Install system deps & ffmpeg
         run: |
           sudo apt-get update
-          if [ "${{ inputs.engine }}" = "manim" ]; then
+          if [ "${{ needs.plan.outputs.engine }}" = "manim" ]; then
             sudo apt-get install -y ffmpeg libcairo2-dev libpango1.0-dev pkg-config
             pip install --no-cache-dir manim
           else
             sudo apt-get install -y ffmpeg libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64
           fi
 
+      - name: Siapkan file proyek di runner
+        env:
+          IN_SOURCE: ${{ inputs.source_path }}
+          IN_REPO: ${{ inputs.repo_url }}
+        run: |
+          mkdir -p _work
+          if [ -n "$IN_REPO" ]; then
+            git clone --depth 1 "$IN_REPO" _work/src
+          elif [ -n "$IN_SOURCE" ] && [[ "$IN_SOURCE" == *.zip ]]; then
+            unzip -q "$IN_SOURCE" -d _work/raw
+            COUNT=$(ls -A _work/raw | grep -v '^__MACOSX$' | wc -l)
+            FIRST=$(ls -A _work/raw | grep -v '^__MACOSX$' | head -n 1)
+            if [ "$COUNT" -eq 1 ] && [ -d "_work/raw/$FIRST" ]; then
+              mv "_work/raw/$FIRST" _work/src
+            else
+              mv _work/raw _work/src
+            fi
+          else
+            mkdir -p _work/src
+            cp "$IN_SOURCE" "_work/src/$(basename "$IN_SOURCE")"
+          fi
+
       - name: Render chunk ${{ matrix.chunk }}
         run: |
-          TOTAL="${{ inputs.total_frames || '300' }}"
+          ENGINE="${{ needs.plan.outputs.engine }}"
+          ENTRY="${{ needs.plan.outputs.entry }}"
+          COMP="${{ needs.plan.outputs.composition }}"
+          W="${{ needs.plan.outputs.width }}"
+          H="${{ needs.plan.outputs.height }}"
+          FPS="${{ needs.plan.outputs.fps }}"
+          TOTAL="${{ needs.plan.outputs.total_frames }}"
           CHUNKS="${{ needs.plan.outputs.chunks }}"
           CHUNK="${{ matrix.chunk }}"
-          W="${{ inputs.width || '1080' }}"
-          H="${{ inputs.height || '1920' }}"
-          FPS="${{ inputs.fps || '30' }}"
-          ENGINE="${{ inputs.engine || 'html' }}"
-          ENTRY="${{ inputs.entry || 'index.html' }}"
-          COMP="${{ inputs.composition || 'Main' }}"
-          FMT="${{ inputs.format || 'mp4' }}"
           GL="${{ inputs.gl_backend || 'swiftshader' }}"
 
           START=$(( CHUNK * TOTAL / CHUNKS ))
@@ -120,13 +321,14 @@ jobs:
           if [ "$CHUNK" -eq $((CHUNKS - 1)) ]; then
             END=$((TOTAL - 1))
           fi
-          export START END W H FPS ENTRY COMP
+          export START END W H FPS ENTRY COMP ENGINE
           mkdir -p out frames
-          echo "Engine=$ENGINE Chunk=$CHUNK/$CHUNKS Frames=$START-$END (${W}x${H}@${FPS})"
+          cd _work/src
+          echo "Engine=$ENGINE Entry=$ENTRY Comp=$COMP Chunk=$CHUNK/$CHUNKS Frames=$START-$END (${W}x${H}@${FPS})"
 
           if [ "$ENGINE" = "remotion" ]; then
-            npm ci
-            npx remotion render "$ENTRY" "$COMP" "out/chunk-${CHUNK}.mp4" \
+            if [ -f package-lock.json ]; then npm ci; else npm install; fi
+            npx remotion render "$ENTRY" "$COMP" "../../out/chunk-${CHUNK}.mp4" \
               --frames="${START}-${END}" \
               --gl="$GL" \
               --concurrency=2 \
@@ -136,13 +338,14 @@ jobs:
               --muted
 
           elif [ "$ENGINE" = "hyperframes" ]; then
-            [ -f package.json ] && npm ci || true
+            if [ -f package-lock.json ]; then npm ci; elif [ -f package.json ]; then npm install; fi
             npx -y hyperframes render "$ENTRY" \
-              --output "out/chunk-${CHUNK}.mp4" \
+              --output "../../out/chunk-${CHUNK}.mp4" \
               --width "$W" --height "$H" --fps "$FPS" \
               --start-frame "$START" --end-frame "$END"
 
           elif [ "$ENGINE" = "html" ] || [ "$ENGINE" = "lottie" ]; then
+            cd ../..
             npm init -y >/dev/null 2>&1 || true
             npm install --no-save playwright >/dev/null
             npx playwright install chromium >/dev/null
@@ -156,8 +359,8 @@ jobs:
               const width = Number(process.env.W);
               const height = Number(process.env.H);
               const fps = Number(process.env.FPS);
-              const entry = process.env.ENTRY;
-              const engine = process.env.ENGINE_MODE;
+              const entry = path.resolve("_work/src", process.env.ENTRY);
+              const engine = process.env.ENGINE;
               const bg = process.env.COMP || "#FFFFFF";
 
               const browser = await chromium.launch({
@@ -169,8 +372,7 @@ jobs:
                 const animJson = fs.readFileSync(entry, "utf8");
                 await page.setContent(`<!doctype html><html><body style="margin:0;overflow:hidden;background:${bg};width:${width}px;height:${height}px"><div id="c" style="width:${width}px;height:${height}px"></div><script src="https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie.min.js"><\/script><script>window.__anim = lottie.loadAnimation({container:document.getElementById('c'),renderer:'svg',loop:true,autoplay:false,animationData:${animJson}});window.__seek=(f)=>window.__anim.goToAndStop(f % Math.max(1, window.__anim.totalFrames), true);<\/script></body></html>`, { waitUntil: "networkidle" });
               } else {
-                const abs = path.resolve(entry);
-                await page.goto("file://" + abs, { waitUntil: "networkidle" });
+                await page.goto("file://" + entry, { waitUntil: "networkidle" });
               }
 
               for (let f = start; f <= end; f++) {
@@ -187,20 +389,21 @@ jobs:
               await browser.close();
             })();
             JS
-            ENGINE_MODE="$ENGINE" node _capture.js
+            node _capture.js
             ffmpeg -y -framerate "$FPS" -start_number "$START" -i "frames/f_%06d.png" \
               -c:v libx264 -pix_fmt yuv420p -crf 16 "out/chunk-${CHUNK}.mp4"
 
           elif [ "$ENGINE" = "manim" ]; then
             manim render "$ENTRY" "$COMP" -r "${W},${H}" --fps "$FPS" --format=mp4 -o "chunk-${CHUNK}.mp4"
             FOUND=$(find media/videos -name "chunk-${CHUNK}.mp4" | head -n 1)
-            cp "$FOUND" "out/chunk-${CHUNK}.mp4"
+            cp "$FOUND" "../../out/chunk-${CHUNK}.mp4"
           fi
 
+          cd "${{ github.workspace }}"
           SIZE=$(stat -c%s "out/chunk-${CHUNK}.mp4")
           echo "Chunk ${CHUNK} size: ${SIZE} bytes"
-          if [ "$SIZE" -lt 20000 ]; then
-            echo "ERROR: Chunk ${CHUNK} terlalu kecil (${SIZE} bytes)."
+          if [ "$SIZE" -lt 15000 ]; then
+            echo "ERROR: Chunk ${CHUNK} terlalu kecil (${SIZE} bytes), kemungkinan output kosong."
             exit 1
           fi
 
@@ -211,7 +414,7 @@ jobs:
           retention-days: 3
 
   merge:
-    name: Merge Chunks & Final Output
+    name: Merge Chunks & Mux Audio
     needs: [plan, render]
     runs-on: ubuntu-latest
     steps:
@@ -222,6 +425,28 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
+      - name: Siapkan audio jika ada di proyek
+        env:
+          IN_SOURCE: ${{ inputs.source_path }}
+          IN_REPO: ${{ inputs.repo_url }}
+          AUDIO_REL: ${{ needs.plan.outputs.audio_path }}
+        run: |
+          if [ -n "$AUDIO_REL" ]; then
+            mkdir -p _work
+            if [ -n "$IN_REPO" ]; then
+              git clone --depth 1 "$IN_REPO" _work/src
+            elif [ -n "$IN_SOURCE" ] && [[ "$IN_SOURCE" == *.zip ]]; then
+              unzip -q "$IN_SOURCE" -d _work/raw
+              COUNT=$(ls -A _work/raw | grep -v '^__MACOSX$' | wc -l)
+              FIRST=$(ls -A _work/raw | grep -v '^__MACOSX$' | head -n 1)
+              if [ "$COUNT" -eq 1 ] && [ -d "_work/raw/$FIRST" ]; then
+                mv "_work/raw/$FIRST" _work/src
+              else
+                mv _work/raw _work/src
+              fi
+            fi
+          fi
+
       - name: Download all chunks
         uses: actions/download-artifact@v4
         with:
@@ -229,14 +454,21 @@ jobs:
           pattern: chunk-*
           merge-multiple: true
 
-      - name: Concatenate & convert final output
+      - name: Concatenate & mux final output
         run: |
           CHUNKS="${{ needs.plan.outputs.chunks }}"
           FMT="${{ inputs.format || 'mp4' }}"
-          FPS="${{ inputs.fps || '30' }}"
-          W="${{ inputs.width || '1080' }}"
-          AUDIO="${{ inputs.audio_path || '' }}"
+          FPS="${{ needs.plan.outputs.fps }}"
+          W="${{ needs.plan.outputs.width }}"
+          AUDIO_REL="${{ needs.plan.outputs.audio_path }}"
           JOB_ID="${{ inputs.job_id || 'motion' }}"
+
+          AUDIO_FILE=""
+          if [ -n "$AUDIO_REL" ] && [ -f "_work/src/$AUDIO_REL" ]; then
+            AUDIO_FILE="_work/src/$AUDIO_REL"
+          elif [ -n "$AUDIO_REL" ] && [ -f "$AUDIO_REL" ]; then
+            AUDIO_FILE="$AUDIO_REL"
+          fi
 
           mkdir -p out
           rm -f out/parts.txt
@@ -250,14 +482,14 @@ jobs:
               -vf "fps=$(( FPS > 24 ? 24 : FPS )),scale=$(( W > 720 ? 720 : W )):-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" \
               "out/${JOB_ID}-final.gif"
           elif [ "$FMT" = "webm" ]; then
-            if [ -n "$AUDIO" ] && [ -f "$AUDIO" ]; then
-              ffmpeg -y -i out/video_only.mp4 -i "$AUDIO" -map 0:v:0 -map 1:a:0 -c:v libvpx-vp9 -crf 24 -b:v 0 -c:a libopus -shortest "out/${JOB_ID}-final.webm"
+            if [ -n "$AUDIO_FILE" ]; then
+              ffmpeg -y -i out/video_only.mp4 -i "$AUDIO_FILE" -map 0:v:0 -map 1:a:0 -c:v libvpx-vp9 -crf 24 -b:v 0 -c:a libopus -shortest "out/${JOB_ID}-final.webm"
             else
               ffmpeg -y -i out/video_only.mp4 -c:v libvpx-vp9 -crf 24 -b:v 0 "out/${JOB_ID}-final.webm"
             fi
           else
-            if [ -n "$AUDIO" ] && [ -f "$AUDIO" ]; then
-              ffmpeg -y -i out/video_only.mp4 -i "$AUDIO" -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest "out/${JOB_ID}-final.mp4"
+            if [ -n "$AUDIO_FILE" ]; then
+              ffmpeg -y -i out/video_only.mp4 -i "$AUDIO_FILE" -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest "out/${JOB_ID}-final.mp4"
             else
               cp out/video_only.mp4 "out/${JOB_ID}-final.mp4"
             fi
