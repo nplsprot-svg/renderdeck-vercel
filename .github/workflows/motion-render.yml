@@ -1,0 +1,271 @@
+name: Universal Motion Render (Max 15 Jobs)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "ID job render"
+        required: false
+        default: "manual"
+      engine:
+        description: "Engine: html | lottie | manim | remotion | hyperframes"
+        required: false
+        default: "html"
+      entry:
+        description: "Path file entry (mis. jobs/xxx/index.html, src/index.ts, scene.py)"
+        required: false
+        default: "index.html"
+      composition:
+        description: "Composition ID / Scene class / BG hex (Lottie)"
+        required: false
+        default: "Main"
+      width:
+        description: "Lebar video (px)"
+        required: false
+        default: "1080"
+      height:
+        description: "Tinggi video (px)"
+        required: false
+        default: "1920"
+      fps:
+        description: "FPS (24 / 30 / 60)"
+        required: false
+        default: "30"
+      total_frames:
+        description: "Total frame"
+        required: false
+        default: "300"
+      chunks:
+        description: "Jumlah job paralel (1-15)"
+        required: false
+        default: "15"
+      format:
+        description: "Format output: mp4 | webm | gif"
+        required: false
+        default: "mp4"
+      gl_backend:
+        description: "WebGL backend: swiftshader | angle"
+        required: false
+        default: "swiftshader"
+      audio_path:
+        description: "Path file audio opsional (mis. audio/mix.wav)"
+        required: false
+        default: ""
+
+jobs:
+  plan:
+    name: Hitung pembagian chunk (maks 15)
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.calc.outputs.matrix }}
+      chunks: ${{ steps.calc.outputs.chunks }}
+    steps:
+      - id: calc
+        run: |
+          REQ="${{ inputs.chunks || '15' }}"
+          CHUNKS=$(( REQ > 15 ? 15 : (REQ < 1 ? 1 : REQ) ))
+          MATRIX=$(python3 -c "import json; print(json.dumps(list(range($CHUNKS))))")
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "chunks=$CHUNKS" >> "$GITHUB_OUTPUT"
+
+  render:
+    name: Render chunk ${{ matrix.chunk }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 15
+      matrix:
+        chunk: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        if: inputs.engine != 'manim'
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        if: inputs.engine == 'manim'
+        with:
+          python-version: "3.11"
+
+      - name: Install system deps & ffmpeg
+        run: |
+          sudo apt-get update
+          if [ "${{ inputs.engine }}" = "manim" ]; then
+            sudo apt-get install -y ffmpeg libcairo2-dev libpango1.0-dev pkg-config
+            pip install --no-cache-dir manim
+          else
+            sudo apt-get install -y ffmpeg libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64
+          fi
+
+      - name: Render chunk ${{ matrix.chunk }}
+        run: |
+          TOTAL="${{ inputs.total_frames || '300' }}"
+          CHUNKS="${{ needs.plan.outputs.chunks }}"
+          CHUNK="${{ matrix.chunk }}"
+          W="${{ inputs.width || '1080' }}"
+          H="${{ inputs.height || '1920' }}"
+          FPS="${{ inputs.fps || '30' }}"
+          ENGINE="${{ inputs.engine || 'html' }}"
+          ENTRY="${{ inputs.entry || 'index.html' }}"
+          COMP="${{ inputs.composition || 'Main' }}"
+          FMT="${{ inputs.format || 'mp4' }}"
+          GL="${{ inputs.gl_backend || 'swiftshader' }}"
+
+          START=$(( CHUNK * TOTAL / CHUNKS ))
+          END=$(( (CHUNK + 1) * TOTAL / CHUNKS - 1 ))
+          if [ "$CHUNK" -eq $((CHUNKS - 1)) ]; then
+            END=$((TOTAL - 1))
+          fi
+          export START END W H FPS ENTRY COMP
+          mkdir -p out frames
+          echo "Engine=$ENGINE Chunk=$CHUNK/$CHUNKS Frames=$START-$END (${W}x${H}@${FPS})"
+
+          if [ "$ENGINE" = "remotion" ]; then
+            npm ci
+            npx remotion render "$ENTRY" "$COMP" "out/chunk-${CHUNK}.mp4" \
+              --frames="${START}-${END}" \
+              --gl="$GL" \
+              --concurrency=2 \
+              --timeout=240000 \
+              --codec=h264 \
+              --crf=16 \
+              --muted
+
+          elif [ "$ENGINE" = "hyperframes" ]; then
+            [ -f package.json ] && npm ci || true
+            npx -y hyperframes render "$ENTRY" \
+              --output "out/chunk-${CHUNK}.mp4" \
+              --width "$W" --height "$H" --fps "$FPS" \
+              --start-frame "$START" --end-frame "$END"
+
+          elif [ "$ENGINE" = "html" ] || [ "$ENGINE" = "lottie" ]; then
+            npm init -y >/dev/null 2>&1 || true
+            npm install --no-save playwright >/dev/null
+            npx playwright install chromium >/dev/null
+            cat << 'JS' > _capture.js
+            const fs = require("fs");
+            const path = require("path");
+            const { chromium } = require("playwright");
+            (async () => {
+              const start = Number(process.env.START);
+              const end = Number(process.env.END);
+              const width = Number(process.env.W);
+              const height = Number(process.env.H);
+              const fps = Number(process.env.FPS);
+              const entry = process.env.ENTRY;
+              const engine = process.env.ENGINE_MODE;
+              const bg = process.env.COMP || "#FFFFFF";
+
+              const browser = await chromium.launch({
+                args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-webgl"]
+              });
+              const page = await browser.newPage({ viewport: { width, height } });
+
+              if (engine === "lottie") {
+                const animJson = fs.readFileSync(entry, "utf8");
+                await page.setContent(`<!doctype html><html><body style="margin:0;overflow:hidden;background:${bg};width:${width}px;height:${height}px"><div id="c" style="width:${width}px;height:${height}px"></div><script src="https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie.min.js"><\/script><script>window.__anim = lottie.loadAnimation({container:document.getElementById('c'),renderer:'svg',loop:true,autoplay:false,animationData:${animJson}});window.__seek=(f)=>window.__anim.goToAndStop(f % Math.max(1, window.__anim.totalFrames), true);<\/script></body></html>`, { waitUntil: "networkidle" });
+              } else {
+                const abs = path.resolve(entry);
+                await page.goto("file://" + abs, { waitUntil: "networkidle" });
+              }
+
+              for (let f = start; f <= end; f++) {
+                await page.evaluate(([fr, rate]) => {
+                  if (typeof window.__seek === "function") {
+                    window.__seek(fr, rate);
+                  } else if (document.getAnimations) {
+                    const ms = (fr / rate) * 1000;
+                    document.getAnimations().forEach((a) => { a.pause(); a.currentTime = ms; });
+                  }
+                }, [f, fps]);
+                await page.screenshot({ path: `frames/f_${String(f).padStart(6, "0")}.png` });
+              }
+              await browser.close();
+            })();
+            JS
+            ENGINE_MODE="$ENGINE" node _capture.js
+            ffmpeg -y -framerate "$FPS" -start_number "$START" -i "frames/f_%06d.png" \
+              -c:v libx264 -pix_fmt yuv420p -crf 16 "out/chunk-${CHUNK}.mp4"
+
+          elif [ "$ENGINE" = "manim" ]; then
+            manim render "$ENTRY" "$COMP" -r "${W},${H}" --fps "$FPS" --format=mp4 -o "chunk-${CHUNK}.mp4"
+            FOUND=$(find media/videos -name "chunk-${CHUNK}.mp4" | head -n 1)
+            cp "$FOUND" "out/chunk-${CHUNK}.mp4"
+          fi
+
+          SIZE=$(stat -c%s "out/chunk-${CHUNK}.mp4")
+          echo "Chunk ${CHUNK} size: ${SIZE} bytes"
+          if [ "$SIZE" -lt 20000 ]; then
+            echo "ERROR: Chunk ${CHUNK} terlalu kecil (${SIZE} bytes)."
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: out/chunk-${{ matrix.chunk }}.mp4
+          retention-days: 3
+
+  merge:
+    name: Merge Chunks & Final Output
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Download all chunks
+        uses: actions/download-artifact@v4
+        with:
+          path: chunks
+          pattern: chunk-*
+          merge-multiple: true
+
+      - name: Concatenate & convert final output
+        run: |
+          CHUNKS="${{ needs.plan.outputs.chunks }}"
+          FMT="${{ inputs.format || 'mp4' }}"
+          FPS="${{ inputs.fps || '30' }}"
+          W="${{ inputs.width || '1080' }}"
+          AUDIO="${{ inputs.audio_path || '' }}"
+          JOB_ID="${{ inputs.job_id || 'motion' }}"
+
+          mkdir -p out
+          rm -f out/parts.txt
+          for i in $(seq 0 $((CHUNKS - 1))); do
+            echo "file '../chunks/chunk-${i}.mp4'" >> out/parts.txt
+          done
+          ffmpeg -y -f concat -safe 0 -i out/parts.txt -c copy out/video_only.mp4
+
+          if [ "$FMT" = "gif" ]; then
+            ffmpeg -y -i out/video_only.mp4 \
+              -vf "fps=$(( FPS > 24 ? 24 : FPS )),scale=$(( W > 720 ? 720 : W )):-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" \
+              "out/${JOB_ID}-final.gif"
+          elif [ "$FMT" = "webm" ]; then
+            if [ -n "$AUDIO" ] && [ -f "$AUDIO" ]; then
+              ffmpeg -y -i out/video_only.mp4 -i "$AUDIO" -map 0:v:0 -map 1:a:0 -c:v libvpx-vp9 -crf 24 -b:v 0 -c:a libopus -shortest "out/${JOB_ID}-final.webm"
+            else
+              ffmpeg -y -i out/video_only.mp4 -c:v libvpx-vp9 -crf 24 -b:v 0 "out/${JOB_ID}-final.webm"
+            fi
+          else
+            if [ -n "$AUDIO" ] && [ -f "$AUDIO" ]; then
+              ffmpeg -y -i out/video_only.mp4 -i "$AUDIO" -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest "out/${JOB_ID}-final.mp4"
+            else
+              cp out/video_only.mp4 "out/${JOB_ID}-final.mp4"
+            fi
+          fi
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: motion-${{ inputs.job_id || 'final' }}
+          path: out/*-final.*
+          retention-days: 14
