@@ -388,7 +388,7 @@ jobs:
               }
               await browser.close();
             })();
-            JS
+          JS
             node _capture.js
             ffmpeg -y -framerate "$FPS" -start_number "$START" -i "frames/f_%06d.png" \
               -c:v libx264 -pix_fmt yuv420p -crf 16 "out/chunk-${CHUNK}.mp4"
