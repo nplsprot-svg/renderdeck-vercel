@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#1C1B18}
+canvas{display:block;width:100%;height:100%}
+</style></head>
+<body><canvas id="c"></canvas><script>
+const c = document.getElementById("c"), ctx = c.getContext("2d");
+c.width = window.innerWidth; c.height = window.innerHeight;
+window.__seek = (frame, fps) => {
+  const t = frame / fps;
+  ctx.fillStyle = "#1C1B18";
+  ctx.fillRect(0, 0, c.width, c.height);
+  const cx = c.width / 2, cy = c.height / 2;
+  for (let i = 0; i < 12; i++) {
+    const a = t * 1.6 + (i * Math.PI * 2) / 12;
+    const r = 140 + Math.sin(t * 3 + i) * 50;
+    ctx.fillStyle = i % 2 === 0 ? "#C84B31" : "#F4F1EA";
+    ctx.beginPath();
+    ctx.arc(cx + Math.cos(a) * r, cy + Math.sin(a) * r, 26, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = "#F4F1EA";
+  ctx.font = "700 64px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("FRAME " + frame, cx, cy + 20);
+};
+window.__seek(0, 30);
+</script></body></html>
