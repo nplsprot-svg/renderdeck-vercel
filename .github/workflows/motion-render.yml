@@ -8,11 +8,11 @@ on:
         required: false
         default: "manual"
       source_path:
-        description: "Path file/ZIP di repo ini (mis. jobs/xxx/project.zip atau index.html)"
+        description: "Path file, ZIP, atau folder parts (jobs/xxx/parts)"
         required: false
         default: ""
       repo_url:
-        description: "URL repo GitHub eksternal (opsional, untuk proyek besar >3.5 MB)"
+        description: "URL repo GitHub eksternal (opsional)"
         required: false
         default: ""
       composition:
@@ -86,9 +86,18 @@ jobs:
           mkdir -p _work
           if [ -n "$IN_REPO" ]; then
             git clone --depth 1 "$IN_REPO" _work/src
+          elif [ -n "$IN_SOURCE" ] && [ -d "$IN_SOURCE" ]; then
+            cat "$IN_SOURCE"/part-* > _work/joined.zip
+            unzip -q _work/joined.zip -d _work/raw
+            COUNT=$(ls -A _work/raw | grep -v '^__MACOSX$' | wc -l)
+            FIRST=$(ls -A _work/raw | grep -v '^__MACOSX$' | head -n 1)
+            if [ "$COUNT" -eq 1 ] && [ -d "_work/raw/$FIRST" ]; then
+              mv "_work/raw/$FIRST" _work/src
+            else
+              mv _work/raw _work/src
+            fi
           elif [ -n "$IN_SOURCE" ] && [[ "$IN_SOURCE" == *.zip ]]; then
             unzip -q "$IN_SOURCE" -d _work/raw
-            # Jika zip punya 1 folder tunggal di dalam, unwrap otomatis
             COUNT=$(ls -A _work/raw | grep -v '^__MACOSX$' | wc -l)
             FIRST=$(ls -A _work/raw | grep -v '^__MACOSX$' | head -n 1)
             if [ "$COUNT" -eq 1 ] && [ -d "_work/raw/$FIRST" ]; then
@@ -117,7 +126,6 @@ jobs:
           total_frames = int(os.environ.get("IN_FRAMES") or 0)
           audio_path = os.environ.get("IN_AUDIO", "").strip()
 
-          # Helper walk
           all_files = []
           for r, dirs, fns in os.walk(root):
               dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", "__MACOSX", "out", "dist")]
@@ -125,7 +133,6 @@ jobs:
                   rel = os.path.relpath(os.path.join(r, fn), root).replace("\\", "/")
                   all_files.append(rel)
 
-          # 1. Check package.json (Remotion / HyperFrames)
           pkg_path = os.path.join(root, "package.json")
           if os.path.isfile(pkg_path):
               try:
@@ -137,7 +144,6 @@ jobs:
                           if os.path.isfile(os.path.join(root, cand)):
                               entry = cand
                               break
-                      # Auto-read Composition from Root.tsx / Root.ts / *.tsx
                       for rel in all_files:
                           if rel.endswith((".tsx", ".ts", ".jsx", ".js")) and ("Root" in rel or "index" in rel):
                               txt = open(os.path.join(root, rel), "r", encoding="utf-8", errors="ignore").read()
@@ -160,7 +166,6 @@ jobs:
                                       md = re.search(r'\bdurationInFrames\s*=\s*\{(\d+)\}', attrs)
                                       if md: total_frames = int(md.group(1))
                                   break
-                      # Also check exported TOTAL = N in story.ts if total_frames still 0
                       if not total_frames:
                           for rel in all_files:
                               if rel.endswith(("story.ts", "story.tsx", "constants.ts")):
@@ -174,10 +179,8 @@ jobs:
               except Exception:
                   pass
 
-          # 2. Check Manim (.py)
           if engine == "html":
-              py_files = [f for f in all_files if f.endswith(".py")]
-              for rel in py_files:
+              for rel in [f for f in all_files if f.endswith(".py")]:
                   txt = open(os.path.join(root, rel), "r", encoding="utf-8", errors="ignore").read()
                   if "manim" in txt:
                       engine = "manim"
@@ -187,10 +190,8 @@ jobs:
                           if mc: comp = mc.group(1)
                       break
 
-          # 3. Check Lottie (.json)
           if engine == "html":
-              json_files = [f for f in all_files if f.endswith(".json") and os.path.basename(f) != "package.json" and os.path.basename(f) != "package-lock.json" and os.path.basename(f) != "tsconfig.json"]
-              for rel in json_files:
+              for rel in [f for f in all_files if f.endswith(".json") and os.path.basename(f) not in ("package.json", "package-lock.json", "tsconfig.json")]:
                   try:
                       j = json.load(open(os.path.join(root, rel), "r", encoding="utf-8"))
                       if isinstance(j, dict) and "layers" in j and "fr" in j:
@@ -205,13 +206,11 @@ jobs:
                   except Exception:
                       pass
 
-          # 4. Fallback HTML / HyperFrames
           if engine in ("html", "hyperframes") and not entry:
               htmls = [f for f in all_files if f.endswith((".html", ".htm"))]
               if htmls:
                   entry = next((h for h in htmls if os.path.basename(h) == "index.html"), htmls[0])
 
-          # Auto-detect audio file if not provided
           if not audio_path:
               for cand in ("audio/mix.wav", "audio/mix.mp3", "mix.wav", "audio.wav", "audio.mp3"):
                   if os.path.isfile(os.path.join(root, cand)):
@@ -289,6 +288,16 @@ jobs:
           mkdir -p _work
           if [ -n "$IN_REPO" ]; then
             git clone --depth 1 "$IN_REPO" _work/src
+          elif [ -n "$IN_SOURCE" ] && [ -d "$IN_SOURCE" ]; then
+            cat "$IN_SOURCE"/part-* > _work/joined.zip
+            unzip -q _work/joined.zip -d _work/raw
+            COUNT=$(ls -A _work/raw | grep -v '^__MACOSX$' | wc -l)
+            FIRST=$(ls -A _work/raw | grep -v '^__MACOSX$' | head -n 1)
+            if [ "$COUNT" -eq 1 ] && [ -d "_work/raw/$FIRST" ]; then
+              mv "_work/raw/$FIRST" _work/src
+            else
+              mv _work/raw _work/src
+            fi
           elif [ -n "$IN_SOURCE" ] && [[ "$IN_SOURCE" == *.zip ]]; then
             unzip -q "$IN_SOURCE" -d _work/raw
             COUNT=$(ls -A _work/raw | grep -v '^__MACOSX$' | wc -l)
@@ -435,6 +444,16 @@ jobs:
             mkdir -p _work
             if [ -n "$IN_REPO" ]; then
               git clone --depth 1 "$IN_REPO" _work/src
+            elif [ -n "$IN_SOURCE" ] && [ -d "$IN_SOURCE" ]; then
+              cat "$IN_SOURCE"/part-* > _work/joined.zip
+              unzip -q _work/joined.zip -d _work/raw
+              COUNT=$(ls -A _work/raw | grep -v '^__MACOSX$' | wc -l)
+              FIRST=$(ls -A _work/raw | grep -v '^__MACOSX$' | head -n 1)
+              if [ "$COUNT" -eq 1 ] && [ -d "_work/raw/$FIRST" ]; then
+                mv "_work/raw/$FIRST" _work/src
+              else
+                mv _work/raw _work/src
+              fi
             elif [ -n "$IN_SOURCE" ] && [[ "$IN_SOURCE" == *.zip ]]; then
               unzip -q "$IN_SOURCE" -d _work/raw
               COUNT=$(ls -A _work/raw | grep -v '^__MACOSX$' | wc -l)
